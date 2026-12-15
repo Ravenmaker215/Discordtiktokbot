@@ -14,6 +14,35 @@ const setup = new SlashCommandBuilder()
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
   .addSubcommand((sub) =>
     sub
+      .setName('manage')
+      .setDescription('Browse, edit or remove watched accounts')
+      .addStringOption((opt) =>
+        opt
+          .setName('platform')
+          .setDescription('Filter by platform')
+          .addChoices(
+            { name: 'TikTok', value: 'tiktok' },
+            { name: 'Twitch', value: 'twitch' },
+            { name: 'YouTube', value: 'youtube' }
+          )
+      )
+      .addUserOption((opt) =>
+        opt.setName('member').setDescription('Show accounts added by this member')
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName('logs')
+      .setDescription('Set, change or disable the private audit channel')
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Private staff channel for changes and denied attempts')
+          .addChannelTypes(ChannelType.GuildText)
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
       .setName('setup')
       .setDescription('Choose who can add accounts and where member alerts go')
       .addRoleOption((opt) =>

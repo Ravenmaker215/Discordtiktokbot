@@ -1,10 +1,15 @@
+import { EmbedBuilder, MessageFlags, PermissionFlagsBits as Permissions } from 'discord.js';
 import {
-  EmbedBuilder,
-  MessageFlags,
-  PermissionFlagsBits as Permissions,
-  ChannelType
-} from 'discord.js';
-import { buildAlert, customImage, destinationFor, platforms } from './alerts.js';
+  buildAlert,
+  checkChannel,
+  checkCreatorRole,
+  customImage,
+  destinationFor,
+  platforms
+} from './alerts.js';
+import { audit, changeSettings, editWatch, setLogChannel } from './audit.js';
+import { AccessDenied } from './storage.js';
+import { managementButtons, browse, logPanel, settingsPanel, manage } from './management.js';
 import { resolveChannel } from './youtube.js';
 
 function hasRole(interaction, roleId) {
@@ -74,6 +79,8 @@ function help(settings, manager, allowed) {
       name: 'Server managers',
       value: [
         'Use `/alerts setup` to select the creator role, posting channel and optional YouTube channel.',
+        'Use `/alerts manage` to filter accounts by member or platform, edit them or confirm a removal.',
+        'Use `/alerts logs` to record changes and blocked attempts in a private staff channel.',
         'Use `/alerts disable` to close member access. Existing alerts continue.',
         'On an add command, choose a channel and an optional role to ping. This is separate from the creator role.'
       ].join('\n')
@@ -82,49 +89,30 @@ function help(settings, manager, allowed) {
   return { embeds: [embed] };
 }
 
-function checkChannel(channel, interaction) {
-  if (
-    !channel ||
-    channel.guildId !== interaction.guildId ||
-    ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)
-  ) {
-    throw new Error('Choose a text or announcement channel in this server.');
-  }
-  const bot = interaction.guild?.members?.me;
-  if (
-    bot &&
-    !channel
-      .permissionsFor(bot)
-      ?.has([Permissions.ViewChannel, Permissions.SendMessages, Permissions.EmbedLinks])
-  ) {
-    throw new Error(
-      'Give the bot View Channel, Send Messages and Embed Links in the destination first.'
-    );
-  }
-  return channel.id;
-}
-
-async function setup(interaction, settings, current) {
+async function setup(ctx) {
+  const { interaction } = ctx;
   const { options, guildId } = interaction;
   const sub = options.getSubcommand();
-  if (sub === 'settings') return settingsSummary(current);
+  if (sub === 'manage')
+    return browse(ctx, options.getString('platform') || 'all', options.getUser('member')?.id);
+  if (sub === 'settings') return settingsPanel(ctx);
+  if (sub === 'logs') {
+    const channel = options.getChannel('channel');
+    if (channel) await setLogChannel(ctx, channel);
+    return logPanel(ctx);
+  }
   if (sub === 'disable') {
-    await settings.set(guildId, { ...current, roleId: null });
+    await changeSettings(ctx, { roleId: null }, 'Creator access disabled');
     return 'Only server managers can make changes. Existing alerts will continue.';
   }
   const role = options.getRole('role', true);
-  if (role.id === guildId || role.managed) {
-    throw new Error(
-      'Choose a creator role you can assign to members, not @everyone or a managed role.'
-    );
-  }
   const youtube = options.getChannel('youtube_channel');
   const updated = {
-    roleId: role.id,
+    roleId: checkCreatorRole(role, guildId),
     channelId: checkChannel(options.getChannel('channel', true), interaction),
     youtubeChannelId: youtube ? checkChannel(youtube, interaction) : null
   };
-  await settings.set(guildId, updated);
+  await changeSettings(ctx, updated, 'Creator settings changed');
   return settingsSummary(updated) + '\nGive that role to your creators and have them type `/help`.';
 }
 
@@ -190,13 +178,14 @@ async function preview(platform, checker, username, saved) {
   return alert;
 }
 
-async function add(interaction, service, username, actor, settings) {
+async function add(ctx, service, username) {
+  const { interaction, actor, settings } = ctx;
   const { options, guildId, commandName: platform } = interaction;
   const { store, checker } = service;
   const channel = options.getChannel('channel');
   const role = options.getRole('role');
   if (!actor.manager && (channel || role)) {
-    throw new Error(
+    throw new AccessDenied(
       'Only server managers can choose the destination or ping role. Leave both blank.'
     );
   }
@@ -221,7 +210,12 @@ async function add(interaction, service, username, actor, settings) {
     initial.sincePublished = Math.min(Date.now(), videos.at(-1)?.published ?? Infinity);
   }
 
-  const { created, user } = await store.add(guildId, username, actor, fields, initial);
+  const { created, user, previous } = await store.add(guildId, username, actor, fields, initial);
+  await audit(ctx, created ? 'Watch added' : 'Watch updated', {
+    platform,
+    before: previous,
+    after: user
+  });
   const where = user.channelId || destinationFor(platform, settings);
   const { label, color, url } = platforms[platform];
   const embed = new EmbedBuilder()
@@ -249,25 +243,29 @@ async function add(interaction, service, username, actor, settings) {
   return { embeds: [embed] };
 }
 
-async function dispatch(interaction, services, settingsStore) {
+async function dispatch(ctx) {
+  const { interaction, services, settings, actor } = ctx;
   const { commandName: platform, guildId, options } = interaction;
-  const settings = await settingsStore.get(guildId);
-  const manager = Boolean(
-    interaction.memberPermissions?.has(Permissions.ManageGuild) ||
-    interaction.memberPermissions?.has(Permissions.Administrator)
-  );
+  const { manager } = actor;
   const allowed = manager || hasRole(interaction, settings.roleId);
   if (platform === 'help') return help(settings, manager, allowed);
+  const sub = options.getSubcommand();
+  ctx.attempt = '/' + platform + ' ' + sub;
   if (platform === 'alerts') {
-    if (!manager) return 'You need Manage Server to change alert settings.';
-    return setup(interaction, settingsStore, settings);
+    if (!manager) {
+      await audit(ctx, 'Blocked: Manage Server required', { denied: true, target: ctx.attempt });
+      return 'You need Manage Server to change alert settings.';
+    }
+    return setup(ctx);
   }
-  if (!allowed) return settingsSummary(settings) + '\nUse `/help` for instructions.';
+  if (!allowed) {
+    if (!['list', 'check'].includes(sub))
+      await audit(ctx, 'Blocked: creator role required', { denied: true, target: ctx.attempt });
+    return settingsSummary(settings) + '\nUse `/help` for instructions.';
+  }
 
-  const actor = { id: interaction.user.id, manager };
   const service = services[platform];
   const { store, checker } = service;
-  const sub = options.getSubcommand();
   if (sub === 'list') return listAccounts(platform, await store.list(guildId), settings, actor);
   if (platform === 'twitch' && !checker.configured && ['add', 'check'].includes(sub)) {
     return 'Twitch needs TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET in Railway. Ask a server manager.';
@@ -275,14 +273,15 @@ async function dispatch(interaction, services, settingsStore) {
   const input = options.getString(platform === 'youtube' ? 'creator' : 'username', true);
   const username =
     platform === 'youtube' ? await resolveChannel(input) : store.normalizeUsername(input);
-  if (sub === 'add') return add(interaction, service, username, actor, settings);
+  ctx.attempt += ' ' + username;
+  if (sub === 'add') return add(ctx, service, username);
   if (sub === 'check') {
     const user = await store.get(guildId, username);
     const own = manager || (user?.memberAdded && user.addedBy === actor.id);
     return preview(platform, checker, username, own ? user : null);
   }
   if (sub === 'remove') {
-    const removed = await store.edit(guildId, username, actor, null);
+    const removed = await editWatch(ctx, platform, username, null);
     return 'Stopped watching ' + accountName(platform, removed) + '.';
   }
   let changes;
@@ -292,7 +291,7 @@ async function dispatch(interaction, services, settingsStore) {
   else if (platform === 'tiktok' && sub === 'cleargame') changes = { game: null };
   else return 'Unknown command. Use `/help` for available commands.';
   if (!Object.keys(changes).length) return 'Choose an image, a description or a reset option.';
-  const updated = await store.edit(guildId, username, actor, changes);
+  const updated = await editWatch(ctx, platform, username, changes);
   return (
     'Updated ' +
     accountName(platform, updated) +
@@ -303,8 +302,17 @@ async function dispatch(interaction, services, settingsStore) {
 }
 
 export async function handleInteraction({ interaction, services, settings }) {
-  if (!interaction.isChatInputCommand()) return;
-  if (!['help', 'alerts', ...Object.keys(services)].includes(interaction.commandName)) return;
+  const slash = interaction.isChatInputCommand();
+  if (slash) {
+    if (!['help', 'alerts', ...Object.keys(services)].includes(interaction.commandName)) return;
+  } else if (
+    !interaction.customId?.startsWith('am:') ||
+    !(
+      interaction.isMessageComponent() ||
+      (interaction.isModalSubmit() && interaction.isFromMessage())
+    )
+  )
+    return;
   if (!interaction.inGuild()) {
     await interaction.reply({
       content: 'Please use this command in a server.',
@@ -312,10 +320,52 @@ export async function handleInteraction({ interaction, services, settings }) {
     });
     return;
   }
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  const response = await dispatch(interaction, services, settings);
-  await interaction.editReply({
-    ...(typeof response === 'string' ? { content: response } : response),
-    allowedMentions: { parse: [] }
-  });
+  const manager = Boolean(
+    interaction.guild?.ownerId === interaction.user.id ||
+    interaction.memberPermissions?.has(Permissions.ManageGuild) ||
+    interaction.memberPermissions?.has(Permissions.Administrator)
+  );
+  const actor = { id: interaction.user.id, manager };
+  const [, owner, action] = interaction.customId?.split(':') ?? [];
+  const blocked = !slash && (!manager || owner !== actor.id);
+  if (slash || blocked) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  else if (action !== 'edit') await interaction.deferUpdate();
+  const ctx = {
+    interaction,
+    services,
+    actor,
+    settingsStore: settings,
+    settings: await settings.get(interaction.guildId),
+    attempt: 'Management menu'
+  };
+  if (blocked) {
+    await audit(ctx, 'Blocked: unauthorized menu access', { denied: true, target: ctx.attempt });
+    return interaction.editReply({
+      content: 'You need Manage Server and your own /alerts manage menu.',
+      allowedMentions: { parse: [] }
+    });
+  }
+  let result;
+  try {
+    result = slash ? await dispatch(ctx) : await manage(ctx);
+  } catch (error) {
+    if (error instanceof AccessDenied)
+      await audit(ctx, 'Blocked: access denied', { denied: true, target: ctx.attempt });
+    throw error;
+  }
+  if (!result) return; // A modal was opened instead.
+  const response = typeof result === 'string' ? { content: result } : result;
+  if (
+    manager &&
+    slash &&
+    (interaction.commandName === 'help' || interaction.options.getSubcommand() === 'list')
+  ) {
+    response.components = [managementButtons(ctx)];
+  }
+  if (ctx.auditFailed && manager) {
+    response.content =
+      (response.content || '') +
+      '\nChange saved, but log delivery failed. Check the staff channel and bot permissions.';
+  }
+  await interaction.editReply({ ...response, allowedMentions: { parse: [] } });
 }

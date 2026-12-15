@@ -43,16 +43,29 @@ export class SettingsStore extends JsonFile {
     return (await this.load()).guilds[guildId] ?? {};
   }
 
-  set(guildId, settings) {
+  set(guildId, changes, expectedLogChannel) {
     return this.update((data) => {
+      const previous = data.guilds[guildId] ?? {};
+      if (
+        expectedLogChannel !== undefined &&
+        (previous.logChannelId ?? null) !== expectedLogChannel
+      ) {
+        throw new Error('Log channel changed. Reopen /alerts logs.');
+      }
+      const settings = { ...previous, ...changes };
       data.guilds[guildId] = settings;
+      return { previous, settings };
     });
   }
 }
 
+export class AccessDenied extends Error {}
+
 function authorize(user, actor) {
   if (!actor.manager && (!user.memberAdded || user.addedBy !== actor.id)) {
-    throw new Error('Only the member who added this account or a server manager can change it.');
+    throw new AccessDenied(
+      'Only the member who added this account or a server manager can change it.'
+    );
   }
 }
 
@@ -102,8 +115,9 @@ export class WatchStore extends JsonFile {
       const now = new Date().toISOString();
       if (existing) {
         authorize(existing, actor);
-        Object.assign(existing, fields, { updatedAt: now });
-        return { created: false, user: existing };
+        const previous = { ...existing };
+        Object.assign(existing, fields, { updatedAt: now, revision: (existing.revision ?? 0) + 1 });
+        return { created: false, user: existing, previous };
       }
       const user = {
         ...initial,
@@ -125,18 +139,26 @@ export class WatchStore extends JsonFile {
     });
   }
 
-  edit(guildId, username, actor, changes) {
+  edit(guildId, username, actor, changes, expected) {
     const key = this.normalizeUsername(username);
     return this.update((data) => {
       const user = data.users.find((u) => u.guildId === guildId && u.username === key);
       if (!user) throw new Error("That account is not on this server's watch list.");
       authorize(user, actor);
+      // Only configuration writes invalidate a panel. Background polls do not.
+      if (expected && (user.id !== expected.id || (user.revision ?? 0) !== expected.revision)) {
+        throw new Error('This account changed. Open /alerts manage again before editing it.');
+      }
+      const previous = { ...user };
       if (changes === null) {
         data.users.splice(data.users.indexOf(user), 1);
       } else {
-        Object.assign(user, changes, { updatedAt: new Date().toISOString() });
+        Object.assign(user, changes, {
+          updatedAt: new Date().toISOString(),
+          revision: (user.revision ?? 0) + 1
+        });
       }
-      return user;
+      return { user, previous };
     });
   }
 

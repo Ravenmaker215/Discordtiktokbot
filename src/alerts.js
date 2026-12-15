@@ -2,6 +2,8 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelType,
+  PermissionFlagsBits as Permissions,
   EmbedBuilder,
   escapeMarkdown
 } from 'discord.js';
@@ -20,6 +22,35 @@ export const platforms = {
 
 export function destinationFor(platform, settings) {
   return (platform === 'youtube' && settings.youtubeChannelId) || settings.channelId;
+}
+
+export function checkChannel(channel, interaction) {
+  if (
+    !channel ||
+    channel.guildId !== interaction.guildId ||
+    ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)
+  ) {
+    throw new Error('Choose a text or announcement channel in this server.');
+  }
+  const bot = interaction.guild?.members?.me;
+  if (
+    bot &&
+    !channel
+      .permissionsFor(bot)
+      ?.has([Permissions.ViewChannel, Permissions.SendMessages, Permissions.EmbedLinks])
+  ) {
+    throw new Error(
+      'Give the bot View Channel, Send Messages and Embed Links in the destination first.'
+    );
+  }
+  return channel.id;
+}
+
+export function checkCreatorRole(role, guildId) {
+  if (!role || role.id === guildId || role.managed || (role.guild && role.guild.id !== guildId)) {
+    throw new Error('Choose an assignable creator role instead of @everyone or a managed role.');
+  }
+  return role.id;
 }
 
 export function customImage(value) {
