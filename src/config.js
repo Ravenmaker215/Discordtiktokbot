@@ -47,6 +47,7 @@ function readBotStatus() {
 
 const twitchClientId = process.env.TWITCH_CLIENT_ID?.trim() ?? '';
 const twitchClientSecret = process.env.TWITCH_CLIENT_SECRET?.trim() ?? '';
+const dataFile = readDataFile();
 
 export const config = {
   discordToken: process.env.DISCORD_TOKEN?.trim() ?? '',
@@ -57,7 +58,10 @@ export const config = {
   botActivityType: readActivityType(),
   botStatus: readBotStatus(),
   pollMs: readPollMs(),
-  dataFile: readDataFile(),
+  dataFile,
+  settingsFile: path.join(path.dirname(dataFile), 'alert-settings.json'),
+  youtubeDataFile: path.join(path.dirname(dataFile), 'youtube-watched-users.json'),
+  youtubePollMs: readPollMs('YOUTUBE_POLL_SECONDS', 300),
   twitchClientId,
   twitchClientSecret,
   twitchEnabled: Boolean(twitchClientId && twitchClientSecret),

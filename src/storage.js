@@ -1,208 +1,149 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { normalizeTikTokUsername } from './usernames.js';
 
-const EMPTY_DATA = {
-  version: 1,
-  users: []
-};
-
-function normalizeGame(game) {
-  const normalized = String(game ?? '').trim();
-
-  return normalized ? normalized.slice(0, 80) : null;
-}
-
-function createUser({
-  username,
-  channelId,
-  roleId,
-  game,
-  addedBy,
-  normalizeUsername = normalizeTikTokUsername
-}) {
-  const now = new Date().toISOString();
-
-  return {
-    username: normalizeUsername(username),
-    channelId,
-    roleId: roleId ?? null,
-    game: normalizeGame(game),
-    addedBy: addedBy ?? null,
-    addedAt: now,
-    updatedAt: now,
-    lastKnownLive: false,
-    lastCheckedAt: null,
-    lastLiveAt: null,
-    lastOfflineAt: null,
-    lastNotifiedAt: null,
-    lastRoomId: null,
-    lastError: null
-  };
-}
-
-function sanitizeData(data, normalizeUsername = normalizeTikTokUsername) {
-  const users = Array.isArray(data?.users) ? data.users : [];
-  const deduped = new Map();
-
-  for (const user of users) {
-    try {
-      const username = normalizeUsername(user.username);
-      deduped.set(username, {
-        ...createUser({
-          username,
-          channelId: user.channelId ?? null,
-          roleId: user.roleId ?? null,
-          game: user.game ?? null,
-          addedBy: user.addedBy ?? null,
-          normalizeUsername
-        }),
-        ...user,
-        username
-      });
-    } catch {
-      // Skip malformed rows instead of preventing the bot from starting.
-    }
-  }
-
-  return {
-    version: 1,
-    users: [...deduped.values()].sort((a, b) =>
-      a.username.localeCompare(b.username)
-    )
-  };
-}
-
-export class WatchStore {
-  constructor(filePath, normalizeUsername = normalizeTikTokUsername) {
+class JsonFile {
+  constructor(filePath, initial) {
     this.filePath = filePath;
-    this.normalizeUsername = normalizeUsername;
+    this.initial = initial;
     this.queue = Promise.resolve();
   }
 
   async load() {
     try {
-      const raw = await fs.readFile(this.filePath, 'utf8');
-      return sanitizeData(JSON.parse(raw), this.normalizeUsername);
+      return JSON.parse(await fs.readFile(this.filePath, 'utf8'));
     } catch (error) {
-      if (error.code === 'ENOENT') {
-        await this.save(EMPTY_DATA);
-        return structuredClone(EMPTY_DATA);
-      }
-
+      if (error.code === 'ENOENT') return structuredClone(this.initial);
       throw error;
     }
   }
 
-  async save(data) {
-    const sanitized = sanitizeData(data, this.normalizeUsername);
-    const directory = path.dirname(this.filePath);
-    const tempFile = `${this.filePath}.tmp`;
-
-    await fs.mkdir(directory, { recursive: true });
-    await fs.writeFile(tempFile, `${JSON.stringify(sanitized, null, 2)}\n`);
-    await fs.rename(tempFile, this.filePath);
-  }
-
-  async update(mutator) {
+  update(mutator) {
     const next = this.queue.then(async () => {
       const data = await this.load();
-      const result = await mutator(data);
-      await this.save(data);
+      const result = mutator(data);
+      const temp = this.filePath + '.tmp';
+      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+      await fs.writeFile(temp, JSON.stringify(data, null, 2) + '\n');
+      await fs.rename(temp, this.filePath);
       return result;
     });
-
     this.queue = next.catch(() => {});
     return next;
   }
+}
 
-  async list() {
-    const data = await this.load();
-    return data.users;
+export class SettingsStore extends JsonFile {
+  constructor(filePath) {
+    super(filePath, { guilds: {} });
   }
 
-  async get(username) {
-    const normalized = this.normalizeUsername(username);
-    const data = await this.load();
-
-    return data.users.find((user) => user.username === normalized) ?? null;
+  async get(guildId) {
+    return (await this.load()).guilds[guildId] ?? {};
   }
 
-  async add({ username, channelId, roleId, game, addedBy }) {
-    const normalized = this.normalizeUsername(username);
-    const normalizedGame = normalizeGame(game);
-
+  set(guildId, settings) {
     return this.update((data) => {
-      const existing = data.users.find((user) => user.username === normalized);
-      const now = new Date().toISOString();
+      data.guilds[guildId] = settings;
+    });
+  }
+}
 
+function authorize(user, actor) {
+  if (!actor.manager && (!user.memberAdded || user.addedBy !== actor.id)) {
+    throw new Error('Only the member who added this account or a server manager can change it.');
+  }
+}
+
+export class WatchStore extends JsonFile {
+  constructor(filePath, normalizeUsername = normalizeTikTokUsername) {
+    super(filePath, { version: 2, users: [] });
+    this.normalizeUsername = normalizeUsername;
+  }
+
+  // Old lists had no guild ID. Bind them to their actual alert channel when possible.
+  async migrateLegacy(resolveGuild) {
+    const { users } = await this.load();
+    if (users.every((user) => user.guildId && user.id)) return;
+    const legacy = users.filter((user) => !user.guildId);
+    const guilds = new Map();
+    for (const { channelId } of legacy) {
+      if (!guilds.has(channelId)) guilds.set(channelId, await resolveGuild(channelId));
+    }
+    await this.update((data) => {
+      data.version = 2;
+      for (const user of data.users) {
+        user.guildId ??= guilds.get(user.channelId);
+        user.id ??= randomUUID();
+      }
+    });
+  }
+
+  async list(guildId) {
+    const { users } = await this.load();
+    return users
+      .filter((user) => user.guildId && (!guildId || user.guildId === guildId))
+      .sort((a, b) => a.username.localeCompare(b.username));
+  }
+
+  async get(guildId, username) {
+    const key = this.normalizeUsername(username);
+    return (await this.load()).users.find(
+      (user) => user.guildId === guildId && user.username === key
+    );
+  }
+
+  // Check ownership inside the write queue, including when two people add at once.
+  add(guildId, username, actor, fields, initial = {}) {
+    const key = this.normalizeUsername(username);
+    return this.update((data) => {
+      const existing = data.users.find((u) => u.guildId === guildId && u.username === key);
+      const now = new Date().toISOString();
       if (existing) {
-        existing.channelId = channelId ?? existing.channelId;
-        existing.roleId = roleId ?? existing.roleId ?? null;
-        existing.game = normalizedGame ?? existing.game ?? null;
-        existing.updatedAt = now;
+        authorize(existing, actor);
+        Object.assign(existing, fields, { updatedAt: now });
         return { created: false, user: existing };
       }
-
-      const user = createUser({
-        username: normalized,
-        channelId,
-        roleId,
-        game: normalizedGame,
-        addedBy,
-        normalizeUsername: this.normalizeUsername
-      });
-
+      const user = {
+        ...initial,
+        ...fields,
+        id: randomUUID(),
+        guildId,
+        username: key,
+        addedBy: actor.id,
+        memberAdded: !actor.manager,
+        addedAt: now,
+        updatedAt: now,
+        lastKnownLive: false,
+        lastCheckedAt: null,
+        lastNotifiedAt: null,
+        lastError: null
+      };
       data.users.push(user);
-      data.users.sort((a, b) => a.username.localeCompare(b.username));
-
       return { created: true, user };
     });
   }
 
-  async remove(username) {
-    const normalized = this.normalizeUsername(username);
-
+  edit(guildId, username, actor, changes) {
+    const key = this.normalizeUsername(username);
     return this.update((data) => {
-      const originalLength = data.users.length;
-      data.users = data.users.filter((user) => user.username !== normalized);
-
-      return originalLength !== data.users.length;
-    });
-  }
-
-  async setGame(username, game) {
-    const normalized = this.normalizeUsername(username);
-    const normalizedGame = normalizeGame(game);
-
-    return this.update((data) => {
-      const user = data.users.find((entry) => entry.username === normalized);
-
-      if (!user) {
-        return null;
+      const user = data.users.find((u) => u.guildId === guildId && u.username === key);
+      if (!user) throw new Error("That account is not on this server's watch list.");
+      authorize(user, actor);
+      if (changes === null) {
+        data.users.splice(data.users.indexOf(user), 1);
+      } else {
+        Object.assign(user, changes, { updatedAt: new Date().toISOString() });
       }
-
-      user.game = normalizedGame;
-      user.updatedAt = new Date().toISOString();
       return user;
     });
   }
 
-  async updateStatus(username, status) {
-    const normalized = this.normalizeUsername(username);
-
+  updateStatus(watch, status) {
     return this.update((data) => {
-      const user = data.users.find((entry) => entry.username === normalized);
-
-      if (!user) {
-        return null;
-      }
-
-      Object.assign(user, {
-        ...status,
-        updatedAt: new Date().toISOString()
-      });
-
+      const user = data.users.find((u) => u.id === watch.id && u.guildId === watch.guildId);
+      if (user) Object.assign(user, status);
       return user;
     });
   }
