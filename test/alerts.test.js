@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -10,6 +10,7 @@ import {
   PermissionFlagsBits
 } from 'discord.js';
 import { commandJson } from '../src/commands.js';
+import { buildAlert } from '../src/alerts.js';
 import { handleInteraction } from '../src/interactions.js';
 import { LiveWatcher } from '../src/live-watcher.js';
 import { SettingsStore, WatchStore } from '../src/storage.js';
@@ -58,7 +59,9 @@ async function fixture(t) {
   const services = {};
   const sent = [];
   const everyone = { id: '1' };
-  const guild = { roles: { everyone }, ownerId: 'owner' };
+  const guild = { roles: { everyone }, ownerId: 'owner', channels: { cache: new Map() } };
+  const limited = { guild: { members: { me: {} } }, permissionsFor: () => ({ has: () => false }) };
+  guild.channels.cache.set('99', limited);
   const staff = (id = '50') => ({
     ...channel,
     id,
@@ -72,6 +75,7 @@ async function fixture(t) {
     channels: {
       fetch: async (id) => ({
         ...staff(id),
+        ...(id === '99' ? limited : {}),
         isTextBased: () => true,
         send: async (payload) => {
           if (state.fail) throw new Error('Discord unavailable');
@@ -108,7 +112,15 @@ async function fixture(t) {
     if (sub) assert.ok(subcommand);
     const options = Object.entries(values).map(([name, value]) => {
       const { type } = subcommand.options.find((opt) => opt.name === name);
-      return { name, type, value: value.id ?? value, role: value, channel: value, user: value };
+      return {
+        name,
+        type,
+        value: value.id ?? value,
+        role: value,
+        channel: value,
+        user: value,
+        attachment: value
+      };
     });
     let response;
     const interaction = {
@@ -150,7 +162,10 @@ async function fixture(t) {
         );
     if (!modal) {
       assert.ok(components.length <= 5);
-      const ids = components.flat().map((c) => c.customId);
+      const ids = components
+        .flat()
+        .map((c) => c.customId)
+        .filter(Boolean);
       assert.ok(ids.every((id) => id.length <= 100));
       assert.equal(new Set(ids).size, ids.length);
     }
@@ -158,7 +173,7 @@ async function fixture(t) {
       ? source.toJSON()
       : components
           .flat()
-          .find((c) => c.customId.split(':')[2] === action && (!label || c.label === label));
+          .find((c) => c.customId?.split(':')[2] === action && (!label || c.label === label));
     assert.ok(target && !target.disabled, 'Missing or disabled ' + action);
     let response;
     let deferred = false;
@@ -174,12 +189,17 @@ async function fixture(t) {
       isModalSubmit: () => modal,
       isFromMessage: () => true,
       user: { id: user },
-      member: { id: user },
+      member: { id: user, roles: { cache: new Set(user === 'guest' ? [] : ['30']) } },
       memberPermissions: { has: () => manager },
       values: [select?.id ?? select ?? target.options?.[0]?.value],
       channels: new Map([[select?.id, select]]),
       roles: new Map([[select?.id, select]]),
-      fields: { getTextInputValue: (key) => fields[key] ?? '' },
+      users: new Map([[select?.id, select]]),
+      members: new Map([[select?.id, select]]),
+      fields: {
+        getTextInputValue: (key) => fields[key] ?? '',
+        getUploadedFiles: () => (fields.upload ? { first: () => fields.upload } : null)
+      },
       deferUpdate: async () => {
         deferred = true;
       },
@@ -442,7 +462,7 @@ test('menus page and filter by platform, including accounts added by another man
   const youtube = await click(empty, 'list', { label: 'Clear member' });
   const details = await click(youtube, 'open');
   assert.match(details.embeds[0].toJSON().description, /UC_x5/);
-  assert.equal((await click(details, 'edit')).toJSON().components.length, 2);
+  assert.equal((await click(details, 'edit')).toJSON().components.length, 3);
 });
 
 test('private audit trail records changes, roles and blocked writes without pinging or leaking signed URLs', async (t) => {
@@ -506,7 +526,8 @@ test('server settings menu updates defaults; audit delivery fails closed without
   assert.deepEqual(await settings.get('1'), {
     roleId: '30',
     channelId: '10',
-    youtubeChannelId: '20'
+    youtubeChannelId: '20',
+    editorsPaused: false
   });
   await run('alerts logs', { channel: staff() }, 'admin');
   state.public = true;
@@ -518,4 +539,215 @@ test('server settings menu updates defaults; audit delivery fails closed without
   assert.match((await click(same, 'restrict')).content, /log delivery failed/);
   assert.equal((await settings.get('1')).roleId, null);
   assert.equal(sent.length, 1);
+});
+
+test('original TikTok announcement keeps title, room, timestamp, button, and only the intended ping', () => {
+  const user = { username: 'example', roleId: '55' };
+  const status = {
+    title: 'WarFrame',
+    hostName: 'Example',
+    avatarUrl: 'https://example.org/avatar.png',
+    previewImageUrl: 'https://example.org/automatic.png',
+    roomId: '77190666112340000',
+    startedAt: '2026-01-20T00:00:00Z'
+  };
+  const original = buildAlert('tiktok', user, status);
+  const embed = original.embeds[0].toJSON();
+  assert.equal(original.content, '<@&55> @example is LIVE on TikTok');
+  assert.deepEqual(original.allowedMentions, { parse: [], roles: ['55'] });
+  assert.equal(embed.title, 'WarFrame');
+  assert.equal(embed.author.name, 'Example');
+  assert.equal(embed.description, 'Tap through to watch the live stream.');
+  assert.equal(embed.color, 0xfe2c55);
+  assert.ok(embed.timestamp);
+  assert.equal(embed.image.url, status.previewImageUrl);
+  assert.deepEqual(embed.fields, [{ name: 'Room', value: status.roomId, inline: true }]);
+  assert.equal(original.components[0].toJSON().components[0].label, 'Watch Stream');
+  const custom = buildAlert('tiktok', { ...user, image, description: 'Welcome @everyone' }, status);
+  const changed = custom.embeds[0].toJSON();
+  assert.deepEqual(changed, {
+    ...embed,
+    description: 'Welcome @everyone',
+    image: { url: image },
+    timestamp: changed.timestamp
+  });
+  assert.deepEqual(custom.allowedMentions, original.allowedMentions);
+});
+
+test('an assigned non-creator can edit only the look of one manager watch, with immediate revocation', async (t) => {
+  const { run, click, services, staff, sent } = await fixture(t);
+  const username = 'example';
+  await run('alerts logs', { channel: staff() }, 'admin');
+  await run('tiktok add', { username, channel, role: { id: '55' }, game: 'Chess' }, 'admin');
+  await run('tiktok add', { username: 'unrelated' }, 'admin');
+  const open = async () => click(await run('alerts manage', {}, 'admin'), 'open');
+  const before = await open();
+  await assert.rejects(click(before, 'editors', { select: { id: 'bot', bot: true } }), /people/);
+  await click(before, 'editors', { select: { id: 'guest' } });
+  assert.match(JSON.stringify(sent.at(-1)), /editors changed.*guest/);
+  const guest = { user: 'guest', manager: false };
+  const mine = await run('myalerts', {}, 'guest');
+  assert.equal(mine.components[0].toJSON().components[0].options.length, 1);
+  assert.match((await run('myalerts', {}, 'guest', '2')).content, /No editable/);
+  const watch = await click(mine, 'choose', guest);
+  assert.deepEqual(watch.allowedMentions, { parse: [] });
+  assert.doesNotMatch(watch.content, /<@/);
+  const modal = await click(watch, 'edit', guest);
+  assert.deepEqual(
+    modal.toJSON().components.map((c) => c.component.custom_id),
+    ['description', 'image', 'upload']
+  );
+  const saved = await click(modal, 'save', {
+    ...guest,
+    fields: { description: 'My alert', image, game: 'Forged' }
+  });
+  assert.equal(saved.embeds[0].toJSON().image.url, image);
+  assert.equal(saved.embeds[0].toJSON().description, 'My alert');
+  await run('tiktok customize', { username, description: 'Changed' }, 'guest');
+  assert.equal(
+    (await run('tiktok check', { username }, 'guest')).embeds[0].toJSON().description,
+    'Changed'
+  );
+  await assert.rejects(
+    run('tiktok customize', { username: 'unrelated', image }, 'guest'),
+    /not assigned/
+  );
+  await run('tiktok remove', { username }, 'guest');
+  await run('tiktok add', { username: 'new' }, 'guest');
+  const store = services.tiktok.store;
+  for (const change of [
+    null,
+    { channelId: '42' },
+    { roleId: '1' },
+    { game: 'Chess' },
+    { editorIds: ['second'] }
+  ])
+    await assert.rejects(
+      store.edit('1', username, { id: 'guest', editorsEnabled: true }, change),
+      /Only the member/
+    );
+  const user = await store.get('1', username);
+  assert.deepEqual(
+    [
+      user.addedBy,
+      user.memberAdded,
+      user.game,
+      user.roleId,
+      user.channelId,
+      user.image,
+      user.description
+    ],
+    ['admin', false, 'Chess', '55', '10', image, 'Changed']
+  );
+  assert.equal((await store.list('1')).length, 2);
+  const sample = await click(mine, 'choose', guest);
+  const pending = await click(sample, 'edit', guest);
+  await click(await open(), 'unassign');
+  await assert.rejects(
+    click(pending, 'save', { ...guest, fields: { description: 'Too late' } }),
+    /no longer/
+  );
+  assert.equal((await store.get('1', username)).description, 'Changed');
+  assert.match((await run('myalerts', {}, 'guest')).content, /No editable/);
+});
+
+test('assigned editors on Twitch and YouTube can use customize and list without taking ownership', async (t) => {
+  const { run, click, services } = await fixture(t);
+  await run('alerts setup', setup, 'admin');
+  for (const [platform, input] of [
+    ['twitch', { username: 'example' }],
+    ['youtube', { creator }]
+  ]) {
+    await run(platform + ' add', input, 'admin');
+    const details = await click(await run('alerts manage', { platform }, 'admin'), 'open');
+    await click(details, 'editors', { select: { id: 'second' } });
+    await run(platform + ' customize', { ...input, image, description: 'Editor' }, 'second');
+    const list = await run(platform + ' list', {}, 'second');
+    assert.match(list.embeds[0].toJSON().title, /\(1\)/);
+    assert.equal(
+      (await run(platform + ' check', input, 'second')).embeds[0].toJSON().image.url,
+      image
+    );
+    await assert.rejects(run(platform + ' add', input, 'second'), /Only the member/);
+    await assert.rejects(run(platform + ' remove', input, 'second'), /Only the member/);
+    assert.equal((await services[platform].store.list('1'))[0].addedBy, 'admin');
+  }
+  await run('alerts disable', {}, 'admin');
+  assert.match((await run('myalerts', {}, 'second')).content, /paused/);
+  await click(await run('alerts settings', {}, 'admin'), 'resume');
+  assert.equal(
+    (await run('myalerts', {}, 'second')).components[0].toJSON().components[0].options.length,
+    2
+  );
+});
+
+test('creator uploads persist, preview privately, post as attachments and are cleaned up', async (t) => {
+  const { run, click, services, watcher, state, sent } = await fixture(t);
+  const bytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const upload = {
+    id: '123',
+    url: 'https://cdn.discordapp.com/ephemeral-attachments/1/2/image.png?token=temporary',
+    size: bytes.length,
+    width: 1,
+    height: 1,
+    contentType: 'image/png'
+  };
+  const get = t.mock.method(globalThis, 'fetch', async () => new Response(bytes));
+  const username = 'my_user';
+  await run('alerts setup', setup, 'admin');
+  const added = await run('tiktok add', { username, upload, description: 'Hello' });
+  const member = { user: 'creator', manager: false };
+  const store = services.tiktok.store;
+  assert.doesNotMatch(JSON.stringify(await store.get('1', username)), /temporary|cdn.discordapp/);
+  assert.equal((await readdir(store.imageDir)).length, 1);
+  const list = await click(added, 'mine', member);
+  const sample = await click(list, 'choose', member);
+  assert.equal(sample.embeds[0].toJSON().image.url, 'attachment://alert.png');
+  assert.deepEqual(sample.files[0].attachment, bytes);
+  const modal = await click(sample, 'edit', member);
+  const edited = await click(modal, 'save', { ...member, fields: { description: 'Edited' } });
+  assert.deepEqual(edited.files[0].attachment, bytes);
+  const replaced = await click(await click(edited, 'edit', member), 'save', {
+    ...member,
+    fields: { description: 'New', upload }
+  });
+  assert.equal((await readdir(store.imageDir)).length, 1);
+  assert.equal(get.mock.callCount(), 2);
+  await assert.rejects(
+    run('tiktok customize', {
+      username,
+      upload: { ...upload, url: 'https://example.com/user.png' }
+    }),
+    /file picker/
+  );
+  await assert.rejects(
+    run('tiktok customize', { username, upload: { ...upload, size: 6000000 } }),
+    /5 MB/
+  );
+  assert.equal(get.mock.callCount(), 2);
+  assert.equal(sent.length, 0);
+  services.tiktok.store = new WatchStore(store.filePath);
+  state.tiktok.isLive = true;
+  await watcher('tiktok').tick();
+  assert.equal(sent[0].embeds[0].toJSON().description, 'New');
+  assert.deepEqual(sent[0].files[0].attachment, bytes);
+  const reset = await click(replaced, 'resetimage', member);
+  assert.deepEqual(reset.attachments, []);
+  assert.equal(reset.files, undefined);
+  assert.equal((await readdir(store.imageDir)).length, 0);
+  await run('tiktok customize', { username, upload });
+  const moved = await run('tiktok add', { username, channel: { ...channel, id: '99' } }, 'admin');
+  assert.match(moved.content, /Attach Files/);
+  state.tiktok.isLive = false;
+  await watcher('tiktok').tick();
+  state.tiktok.isLive = true;
+  await watcher('tiktok').tick();
+  assert.equal(sent.at(-1).channel, '99');
+  assert.equal(sent.at(-1).files, undefined);
+  assert.equal(sent.at(-1).embeds[0].toJSON().description, 'New');
+  await run('tiktok remove', { username });
+  assert.equal((await readdir(store.imageDir)).length, 0);
 });
