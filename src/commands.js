@@ -27,7 +27,7 @@ const setup = new SlashCommandBuilder()
           )
       )
       .addUserOption((opt) =>
-        opt.setName('member').setDescription('Show accounts added by this member')
+        opt.setName('member').setDescription('Show accounts added by or assigned to this member')
       )
   )
   .addSubcommand((sub) =>
@@ -66,6 +66,10 @@ const help = new SlashCommandBuilder()
   .setName('help')
   .setDescription('Learn how to add your channel and customize your alerts privately');
 
+const mine = new SlashCommandBuilder()
+  .setName('myalerts')
+  .setDescription('Privately edit the image and description for your own or assigned alerts');
+
 function appearance(sub) {
   return sub
     .addStringOption((opt) =>
@@ -77,6 +81,11 @@ function appearance(sub) {
     )
     .addStringOption((opt) =>
       opt.setName('image').setDescription('Direct HTTPS link to a public image').setMaxLength(2000)
+    )
+    .addAttachmentOption((opt) =>
+      opt
+        .setName('upload')
+        .setDescription('Upload a PNG, JPG, GIF or WebP up to 5 MB instead of an image link')
     );
 }
 
@@ -168,5 +177,5 @@ function platformCommand(name, label) {
 export const tiktokCommand = platformCommand('tiktok', 'TikTok');
 export const twitchCommand = platformCommand('twitch', 'Twitch');
 export const youtubeCommand = platformCommand('youtube', 'YouTube');
-export const commands = [help, setup, tiktokCommand, twitchCommand, youtubeCommand];
+export const commands = [help, mine, setup, tiktokCommand, twitchCommand, youtubeCommand];
 export const commandJson = commands.map((command) => command.toJSON());

@@ -5,6 +5,8 @@ import {
   ChannelSelectMenuBuilder,
   ChannelType,
   EmbedBuilder,
+  FileUploadBuilder,
+  PermissionFlagsBits,
   LabelBuilder,
   ModalBuilder,
   RoleSelectMenuBuilder,
@@ -15,12 +17,15 @@ import {
   escapeMarkdown
 } from 'discord.js';
 import {
+  buildAlert,
   checkChannel,
   checkCreatorRole,
   customImage,
   destinationFor,
-  platforms
+  platforms,
+  uploadedImage
 } from './alerts.js';
+import { AccessDenied, canCustomize } from './storage.js';
 import { changeSettings, editWatch, setLogChannel } from './audit.js';
 
 const pageSize = 8;
@@ -60,7 +65,7 @@ export async function browse(ctx, filter = 'all', member = '', page = 0, notice 
       .filter((key) => filter === 'all' || key === filter)
       .map(async (platform) =>
         (await services[platform].store.list(interaction.guildId))
-          .filter((user) => !member || user.addedBy === member)
+          .filter((user) => !member || user.addedBy === member || user.editorIds?.includes(member))
           .map((user) => ({ user, platform }))
       )
   );
@@ -73,7 +78,7 @@ export async function browse(ctx, filter = 'all', member = '', page = 0, notice 
     .setColor(0x5865f2)
     .setTitle((platforms[filter]?.label || 'All platforms') + ' | ' + entries.length + ' watched')
     .setDescription(
-      (member ? 'Added by <@' + member + '>\n\n' : '') +
+      (member ? 'Added by or assigned to <@' + member + '>\n\n' : '') +
         (visible
           .map(
             ({ user, platform }, i) =>
@@ -122,7 +127,7 @@ export async function browse(ctx, filter = 'all', member = '', page = 0, notice 
     row(
       new UserSelectMenuBuilder()
         .setCustomId(id(ctx, 'member', filter))
-        .setPlaceholder('Filter by who added the account')
+        .setPlaceholder('Filter by creator or editor')
     ),
     row(
       button(listId(page - 1), 'Previous', ButtonStyle.Secondary, page === 0),
@@ -152,7 +157,8 @@ export function settingsPanel(ctx, notice) {
       field('Creator access', s.roleId ? roleName(s.roleId) : 'Managers only'),
       field('Streams', channelName(s.channelId)),
       field('YouTube', s.youtubeChannelId ? channelName(s.youtubeChannelId) : 'Same as streams'),
-      field('Audit logs', s.logChannelId ? channelName(s.logChannelId) : 'Off')
+      field('Audit logs', s.logChannelId ? channelName(s.logChannelId) : 'Off'),
+      field('Assigned editors', s.editorsPaused ? 'Paused' : 'Enabled')
     );
   return panel(
     embed,
@@ -175,7 +181,13 @@ export function settingsPanel(ctx, notice) {
           ButtonStyle.Secondary,
           !s.youtubeChannelId
         ),
-        button(id(ctx, 'restrict'), 'Disable creator access', ButtonStyle.Danger, !s.roleId)
+        button(
+          id(ctx, 'restrict'),
+          'Disable member access',
+          ButtonStyle.Danger,
+          !s.roleId && s.editorsPaused === true
+        ),
+        ...(s.editorsPaused ? [button(id(ctx, 'resume'), 'Resume editors')] : [])
       ),
       row(button(id(ctx, 'list'), 'Accounts'), button(id(ctx, 'logs'), 'Audit logs'))
     ],
@@ -263,7 +275,15 @@ function details(ctx, platform, user, confirm = false, notice = null) {
         'Status',
         status + (Number.isFinite(checked) ? ' <t:' + Math.floor(checked / 1000) + ':R>' : '')
       ),
-      field('Image', user.image ? 'Custom' : 'Automatic')
+      field('Image', user.image ? 'Custom' : 'Automatic'),
+      {
+        name: 'Image and description editors',
+        value:
+          (user.editorIds?.map((id) => '<@' + id + '>').join(', ') || 'None') +
+          (ctx.settings.editorsPaused
+            ? ' (paused in Server settings)'
+            : '\nEditors use `/myalerts`.')
+      }
     );
   if (platform === 'tiktok')
     embed.addFields(field('Game', user.game ? escapeMarkdown(user.game) : 'Automatic'));
@@ -291,7 +311,16 @@ function details(ctx, platform, user, confirm = false, notice = null) {
       ),
       rolePicker(control('ping'), 'Change the ping role'),
       row(
+        new UserSelectMenuBuilder()
+          .setCustomId(control('editors'))
+          .setMinValues(0)
+          .setMaxValues(5)
+          .setPlaceholder('Assign image and description editors')
+          .setDefaultUsers(user.editorIds || [])
+      ),
+      row(
         button(control('edit'), 'Edit alert', ButtonStyle.Primary),
+        ...(user.image ? [button(control('resetimage'), 'Reset image')] : []),
         button(control('silent'), 'Clear ping', ButtonStyle.Secondary, !user.roleId),
         ...(user.memberAdded
           ? [
@@ -304,32 +333,202 @@ function details(ctx, platform, user, confirm = false, notice = null) {
             ]
           : [])
       ),
-      row(back, button(control('remove'), 'Remove account', ButtonStyle.Danger))
+      row(
+        back,
+        button(
+          control('unassign'),
+          'Clear editors',
+          ButtonStyle.Secondary,
+          !user.editorIds?.length
+        ),
+        button(control('remove'), 'Remove account', ButtonStyle.Danger)
+      )
     ],
     notice
   );
 }
 
-function editModal(ctx, platform, user) {
+function editModal(ctx, platform, user, personal = false) {
   function input(key, label, limit, style = TextInputStyle.Short) {
     const text = new TextInputBuilder()
       .setCustomId(key)
       .setStyle(style)
       .setRequired(false)
       .setMaxLength(limit)
-      .setPlaceholder('Leave blank for automatic');
-    if (user[key]) text.setValue(user[key].slice(0, limit));
+      .setPlaceholder(
+        key === 'image' && user.image?.startsWith('upload:')
+          ? 'Leave blank to keep the current upload'
+          : 'Leave blank for automatic'
+      );
+    if (user[key] && !(key === 'image' && user.image.startsWith('upload:')))
+      text.setValue(user[key].slice(0, limit));
     return new LabelBuilder().setLabel(label).setTextInputComponent(text);
   }
   const modal = new ModalBuilder()
-    .setCustomId(watchId(ctx, 'save', platform, user))
+    .setCustomId(
+      personal ? memberId(ctx, 'save', platform, user) : watchId(ctx, 'save', platform, user)
+    )
     .setTitle(('Edit ' + user.username).slice(0, 45))
     .addLabelComponents(
       input('description', 'Alert description', 1500, TextInputStyle.Paragraph),
-      input('image', 'Public HTTPS image link', 2000)
+      input('image', 'Public HTTPS image link', 2000),
+      new LabelBuilder()
+        .setLabel('Upload an image instead (up to 5 MB)')
+        .setFileUploadComponent(
+          new FileUploadBuilder()
+            .setCustomId('upload')
+            .setRequired(false)
+            .setMinValues(0)
+            .setMaxValues(1)
+        )
     );
-  if (platform === 'tiktok') modal.addLabelComponents(input('game', 'Game or category', 80));
+  if (!personal && platform === 'tiktok')
+    modal.addLabelComponents(input('game', 'Game or category', 80));
   return modal;
+}
+
+async function readAppearance(fields, user) {
+  const description = fields.getTextInputValue('description').trim() || null;
+  const link = fields.getTextInputValue('image').trim();
+  const upload =
+    fields.fields?.has('upload') === false ? null : fields.getUploadedFiles('upload')?.first();
+  if (upload) return { description, image: await uploadedImage(upload) };
+  if (!link && user.image?.startsWith('upload:')) return { description };
+  return { description, image: link ? customImage(link) : null };
+}
+
+// Member controls never dispatch to the server management menu.
+const personalId = (ctx, ...parts) => ['ma', ctx.actor.id, ...parts].join(':');
+const memberId = (ctx, action, platform, user) =>
+  personalId(ctx, action, platform, user.id, user.revision ?? 0);
+
+export function myAlertsButton(ctx) {
+  return row(button(personalId(ctx, 'mine', 0), 'My alerts', ButtonStyle.Primary));
+}
+
+export async function myAlerts(ctx, page = 0) {
+  const entries = (
+    await Promise.all(
+      Object.entries(ctx.services).map(async ([platform, service]) =>
+        (await service.store.list(ctx.interaction.guildId))
+          .filter((user) => canCustomize(user, ctx.actor))
+          .map((user) => ({ user, platform }))
+      )
+    )
+  ).flat();
+  if (!entries.length)
+    return {
+      content: ctx.settings.editorsPaused
+        ? 'Member editing is paused. Ask a manager to resume editors in /alerts settings.'
+        : 'No editable alerts yet. Ask a manager to select your account in /alerts manage and assign you as an editor.',
+      embeds: [],
+      components: [],
+      attachments: []
+    };
+  const pages = Math.ceil(entries.length / pageSize);
+  page = Math.max(0, Math.min(page, pages - 1));
+  const options = entries
+    .slice(page * pageSize, (page + 1) * pageSize)
+    .map(({ user, platform }) => ({
+      label: platforms[platform].label + ' | ' + account(user),
+      description: user.username.slice(0, 100),
+      value: platform + ':' + user.id
+    }));
+  const components = [
+    row(
+      new StringSelectMenuBuilder()
+        .setCustomId(personalId(ctx, 'choose'))
+        .setPlaceholder('Choose an alert')
+        .addOptions(options)
+    )
+  ];
+  if (pages > 1)
+    components.push(
+      row(
+        button(personalId(ctx, 'mine', page - 1), 'Previous', ButtonStyle.Secondary, page === 0),
+        button(personalId(ctx, 'mine', page + 1), 'Next', ButtonStyle.Secondary, page + 1 >= pages)
+      )
+    );
+  return {
+    content: '**My alerts** | Choose an account to change its image or description.',
+    embeds: [],
+    components,
+    attachments: []
+  };
+}
+
+async function sample(ctx, platform, user, notice) {
+  const store = ctx.services[platform].store;
+  const status =
+    platform === 'youtube'
+      ? {
+          title: 'New YouTube video',
+          url: platforms.youtube.url(user.username),
+          description: 'The video description will appear here.'
+        }
+      : { roomId: user.lastRoomId };
+  const canPreview = ctx.interaction.appPermissions?.has(PermissionFlagsBits.AttachFiles) !== false;
+  const alert = buildAlert(
+    platform,
+    { ...user, roleId: null },
+    status,
+    canPreview ? await store.readImage(user) : null
+  );
+  const control = (action) => memberId(ctx, action, platform, user);
+  alert.content =
+    (notice ? notice + ' ' : '') +
+    'Private sample. Live details and automatic images appear when posted.';
+  if (!canPreview && user.image?.startsWith('upload:'))
+    alert.content += ' I need Attach Files here to preview your upload.';
+  alert.attachments = [];
+  alert.components.push(
+    row(
+      button(control('edit'), 'Edit alert', ButtonStyle.Primary),
+      button(control('resetimage'), 'Reset image', ButtonStyle.Secondary, !user.image),
+      button(control('resettext'), 'Reset description', ButtonStyle.Secondary, !user.description),
+      button(personalId(ctx, 'mine', 0), 'My alerts')
+    )
+  );
+  return alert;
+}
+
+export async function memberMenu(ctx) {
+  const { interaction, services, actor } = ctx;
+  const [, , action, key, ref, num] = interaction.customId.split(':');
+  if (action === 'mine') return myAlerts(ctx, Number(key));
+  const [platform, watch] = action === 'choose' ? interaction.values[0].split(':') : [key, ref];
+  if (!Object.hasOwn(platforms, platform)) throw new Error('Reopen /myalerts.');
+  const user = (await services[platform].store.list(interaction.guildId)).find(
+    (u) => u.id === watch
+  );
+  ctx.attempt = 'My alerts: ' + platform + ' ' + action;
+  if (!canCustomize(user, actor))
+    throw new AccessDenied('You no longer have access to this alert. Reopen /myalerts.');
+  if (action === 'choose') return sample(ctx, platform, user);
+  if (Number(num) !== (user.revision ?? 0))
+    throw new Error('This alert changed. Reopen /myalerts.');
+  let changes;
+  switch (action) {
+    case 'edit':
+      await interaction.showModal(editModal(ctx, platform, user, true));
+      return;
+    case 'save':
+      changes = await readAppearance(interaction.fields, user);
+      break;
+    case 'resetimage':
+      changes = { image: null };
+      break;
+    case 'resettext':
+      changes = { description: null };
+      break;
+    default:
+      throw new AccessDenied('Use /myalerts to edit the image or description.');
+  }
+  const updated = await editWatch(ctx, platform, user.username, changes, {
+    id: watch,
+    revision: Number(num)
+  });
+  return sample(ctx, platform, updated, 'Saved for future alerts.');
 }
 
 async function selectedChannel(interaction) {
@@ -382,13 +581,23 @@ export async function manage(ctx) {
       if (!settings.channelId) throw new Error('Choose a stream channel first.');
       await changeSettings(
         ctx,
-        { roleId: checkCreatorRole(interaction.roles.get(values[0]), guildId) },
+        {
+          roleId: checkCreatorRole(interaction.roles.get(values[0]), guildId),
+          editorsPaused: false
+        },
         'Creator role changed'
       );
       return settingsPanel(ctx, 'Creator role updated.');
     case 'restrict':
-      await changeSettings(ctx, { roleId: null }, 'Creator access disabled');
+      await changeSettings(
+        ctx,
+        { roleId: null, editorsPaused: true },
+        'Creator and editor access disabled'
+      );
       return settingsPanel(ctx, 'Only managers can make changes. Existing alerts will continue.');
+    case 'resume':
+      await changeSettings(ctx, { editorsPaused: false }, 'Assigned editors enabled');
+      return settingsPanel(ctx, 'Assigned editors can use /myalerts again.');
   }
   const [platform, watch] = action === 'open' ? values[0].split(':') : [key, ref];
   if (!Object.hasOwn(platforms, platform)) throw new Error('Open /alerts manage again.');
@@ -419,12 +628,32 @@ export async function manage(ctx) {
       );
     }
     case 'save': {
-      const value = (key) => interaction.fields.getTextInputValue(key).trim() || null;
-      const image = value('image');
-      changes = { description: value('description'), image: image && customImage(image) };
-      if (platform === 'tiktok') changes.game = value('game');
+      changes = await readAppearance(interaction.fields, user);
+      if (platform === 'tiktok')
+        changes.game = interaction.fields.getTextInputValue('game').trim() || null;
       break;
     }
+    case 'editors': {
+      if (
+        values.length > 5 ||
+        values.some(
+          (id) =>
+            !interaction.members.has(id) ||
+            !interaction.users.has(id) ||
+            interaction.users.get(id).bot
+        )
+      ) {
+        throw new Error('Choose up to five people from this server, not bot accounts.');
+      }
+      changes = { editorIds: [...new Set(values)] };
+      break;
+    }
+    case 'unassign':
+      changes = { editorIds: [] };
+      break;
+    case 'resetimage':
+      changes = { image: null };
+      break;
     case 'ping': {
       const role = interaction.roles.get(values[0]);
       if (!role || role.id === guildId || (role.guild?.id && role.guild.id !== guildId))
@@ -447,5 +676,10 @@ export async function manage(ctx) {
       throw new Error('Please reopen /alerts manage.');
   }
   const updated = await editWatch(ctx, platform, user.username, changes, expected);
-  return details(ctx, platform, updated, false, 'Alert updated.');
+  const notice = changes.editorIds?.length
+    ? settings.editorsPaused
+      ? 'Editors saved. Resume editors in Server settings to enable access.'
+      : 'Editors saved. They can now use `/myalerts` to change the image and description.'
+    : 'Alert updated.';
+  return details(ctx, platform, updated, false, notice);
 }

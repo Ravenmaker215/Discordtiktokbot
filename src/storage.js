@@ -22,7 +22,7 @@ class JsonFile {
   update(mutator) {
     const next = this.queue.then(async () => {
       const data = await this.load();
-      const result = mutator(data);
+      const result = await mutator(data);
       const temp = this.filePath + '.tmp';
       await fs.mkdir(path.dirname(this.filePath), { recursive: true });
       await fs.writeFile(temp, JSON.stringify(data, null, 2) + '\n');
@@ -61,18 +61,86 @@ export class SettingsStore extends JsonFile {
 
 export class AccessDenied extends Error {}
 
-function authorize(user, actor) {
-  if (!actor.manager && (!user.memberAdded || user.addedBy !== actor.id)) {
-    throw new AccessDenied(
-      'Only the member who added this account or a server manager can change it.'
-    );
-  }
+function ownsWatch(user, actor) {
+  return actor.creator && user.memberAdded && user.addedBy === actor.id;
 }
+
+export function canCustomize(user, actor) {
+  return Boolean(
+    user &&
+    (actor.manager ||
+      ownsWatch(user, actor) ||
+      (actor.editorsEnabled && user.editorIds?.includes(actor.id)))
+  );
+}
+
+function authorize(user, actor, changes) {
+  if (actor.manager) return;
+  const own = ownsWatch(user, actor);
+  if (changes === null && own) return;
+  if (
+    changes &&
+    canCustomize(user, actor) &&
+    Object.keys(changes).every(
+      (key) => key === 'image' || key === 'description' || (own && key === 'game')
+    )
+  )
+    return;
+  throw new AccessDenied(
+    'Only the member who added this account or a server manager can manage it. For the image and description, ask a manager to assign you in /alerts manage.'
+  );
+}
+
+const uploadPattern = /^upload:([a-f0-9-]{36}\.(?:png|jpg|gif|webp))$/;
 
 export class WatchStore extends JsonFile {
   constructor(filePath, normalizeUsername = normalizeTikTokUsername) {
     super(filePath, { version: 2, users: [] });
     this.normalizeUsername = normalizeUsername;
+    this.imageDir = filePath + '.images';
+  }
+
+  async readImage(user) {
+    const name = uploadPattern.exec(user.image)?.[1];
+    if (!name) return null;
+    try {
+      return {
+        name: 'alert.' + name.split('.').pop(),
+        attachment: await fs.readFile(path.join(this.imageDir, name))
+      };
+    } catch {
+      console.warn('Uploaded image unavailable for watch ' + user.id + '. Using the default.');
+      return null;
+    }
+  }
+
+  // Store only a unique filename in JSON. Replace the old file after the JSON commit succeeds.
+  async changeWatch(changes, mutate) {
+    let staged;
+    let result;
+    try {
+      result = await this.update(async (data) => {
+        const next = mutate(data);
+        if (Buffer.isBuffer(changes?.image?.bytes)) {
+          const { bytes, extension } = changes.image;
+          const name = randomUUID() + '.' + extension;
+          if (!uploadPattern.test('upload:' + name)) throw new Error('Unsupported image type.');
+          await fs.mkdir(this.imageDir, { recursive: true });
+          staged = path.join(this.imageDir, name);
+          await fs.writeFile(staged, bytes, { flag: 'wx' });
+          next.user.image = 'upload:' + name;
+        }
+        return next;
+      });
+    } catch (error) {
+      if (staged) await fs.unlink(staged).catch(() => {});
+      throw error;
+    }
+    const old = uploadPattern.exec(result.previous?.image)?.[1];
+    if (old && (changes === null || result.previous.image !== result.user.image)) {
+      await fs.unlink(path.join(this.imageDir, old)).catch(() => {});
+    }
+    return result;
   }
 
   // Old lists had no guild ID. Bind them to their actual alert channel when possible.
@@ -110,11 +178,18 @@ export class WatchStore extends JsonFile {
   // Check ownership inside the write queue, including when two people add at once.
   add(guildId, username, actor, fields, initial = {}) {
     const key = this.normalizeUsername(username);
-    return this.update((data) => {
+    return this.changeWatch(fields, (data) => {
+      if (!actor.manager && !actor.creator)
+        throw new AccessDenied('You need the creator role to add accounts.');
       const existing = data.users.find((u) => u.guildId === guildId && u.username === key);
       const now = new Date().toISOString();
       if (existing) {
-        authorize(existing, actor);
+        if (!actor.manager && !ownsWatch(existing, actor)) {
+          throw new AccessDenied(
+            'Only the member who added this account or a manager can add it again. Use /myalerts for assigned accounts.'
+          );
+        }
+        authorize(existing, actor, fields);
         const previous = { ...existing };
         Object.assign(existing, fields, { updatedAt: now, revision: (existing.revision ?? 0) + 1 });
         return { created: false, user: existing, previous };
@@ -141,13 +216,13 @@ export class WatchStore extends JsonFile {
 
   edit(guildId, username, actor, changes, expected) {
     const key = this.normalizeUsername(username);
-    return this.update((data) => {
+    return this.changeWatch(changes, (data) => {
       const user = data.users.find((u) => u.guildId === guildId && u.username === key);
       if (!user) throw new Error("That account is not on this server's watch list.");
-      authorize(user, actor);
+      authorize(user, actor, changes);
       // Only configuration writes invalidate a panel. Background polls do not.
       if (expected && (user.id !== expected.id || (user.revision ?? 0) !== expected.revision)) {
-        throw new Error('This account changed. Open /alerts manage again before editing it.');
+        throw new Error('This account changed. Reopen the account before editing it.');
       }
       const previous = { ...user };
       if (changes === null) {

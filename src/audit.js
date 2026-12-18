@@ -24,7 +24,10 @@ function safeText(value, limit = 240) {
 }
 
 function display(key, value) {
+  if (key === 'editorsPaused') return value ? 'Paused' : 'Enabled';
   if (!value) return 'None';
+  if (key === 'editorIds') return value.map((id) => '<@' + id + '>').join(', ') || 'None';
+  if (key === 'image' && value.startsWith('upload:')) return 'Uploaded image';
   if (key === 'image')
     return URL.canParse(value) ? 'Image from ' + new URL(value).hostname : 'Custom image';
   if (key.endsWith('ChannelId') || key === 'channelId') return '<#' + value + '>';
@@ -37,12 +40,14 @@ function changeFields(before, after, platform, settings) {
     ? {
         channelId: 'Destination',
         roleId: 'Ping role',
+        editorIds: 'Image and description editors',
         description: 'Description',
         image: 'Image',
         game: 'Game'
       }
     : {
         roleId: 'Creator role',
+        editorsPaused: 'Assigned editors',
         channelId: 'Streams',
         youtubeChannelId: 'Videos',
         logChannelId: 'Audit channel'
@@ -145,10 +150,15 @@ export async function editWatch(ctx, platform, username, changes, expected) {
     changes,
     expected
   );
-  await audit(ctx, changes ? 'Watch updated' : 'Watch removed', {
-    platform,
-    before: previous,
-    after: changes ? user : null
-  });
+  if (changes) ctx.changedWatch = { platform, user };
+  await audit(
+    ctx,
+    changes?.editorIds ? 'Alert editors changed' : changes ? 'Watch updated' : 'Watch removed',
+    {
+      platform,
+      before: previous,
+      after: changes ? user : null
+    }
+  );
   return user;
 }

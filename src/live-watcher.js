@@ -76,7 +76,7 @@ export class LiveWatcher {
       (user.memberAdded
         ? destinationFor(this.platform, await this.settings.get(user.guildId))
         : this.defaultAlertChannelId);
-    await sendAlert(this.client, this.platform, user, status, channelId);
+    await sendAlert(this.client, this.platform, user, status, channelId, this.store);
     return true;
   }
 

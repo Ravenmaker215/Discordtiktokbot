@@ -1,15 +1,26 @@
 import { EmbedBuilder, MessageFlags, PermissionFlagsBits as Permissions } from 'discord.js';
 import {
   buildAlert,
+  canAttach,
   checkChannel,
   checkCreatorRole,
   customImage,
   destinationFor,
-  platforms
+  platforms,
+  uploadedImage
 } from './alerts.js';
 import { audit, changeSettings, editWatch, setLogChannel } from './audit.js';
-import { AccessDenied } from './storage.js';
-import { managementButtons, browse, logPanel, settingsPanel, manage } from './management.js';
+import { AccessDenied, canCustomize } from './storage.js';
+import {
+  managementButtons,
+  browse,
+  logPanel,
+  settingsPanel,
+  manage,
+  myAlerts,
+  memberMenu,
+  myAlertsButton
+} from './management.js';
 import { resolveChannel } from './youtube.js';
 
 function hasRole(interaction, roleId) {
@@ -22,7 +33,7 @@ function hasRole(interaction, roleId) {
 }
 
 function settingsSummary(settings) {
-  if (!settings.roleId) return 'Only members with Manage Server can manage alerts.';
+  if (!settings.roleId) return 'Only members with Manage Server can add accounts.';
   return (
     'Members with <@&' +
     settings.roleId +
@@ -61,8 +72,9 @@ function help(settings, manager, allowed) {
     {
       name: 'Choose your look',
       value: [
-        'Use `/youtube customize`, `/twitch customize` or `/tiktok customize`.',
-        'Enter the account, then add a description, a direct HTTPS image link, or reset either field.',
+        'Use `/myalerts` to edit your own or assigned accounts. A manager can assign you without giving you the creator role.',
+        'Choose Edit alert to change the description, upload a picture (up to 5 MB) or paste an HTTPS image link.',
+        'You can also use `/youtube customize`, `/twitch customize` or `/tiktok customize`.',
         'Use `/tiktok game` to set the game. Twitch supplies its own.'
       ].join('\n')
     },
@@ -79,7 +91,7 @@ function help(settings, manager, allowed) {
       name: 'Server managers',
       value: [
         'Use `/alerts setup` to select the creator role, posting channel and optional YouTube channel.',
-        'Use `/alerts manage` to filter accounts by member or platform, edit them or confirm a removal.',
+        'Use `/alerts manage` to choose an account, assign image and description editors, or remove an account.',
         'Use `/alerts logs` to record changes and blocked attempts in a private staff channel.',
         'Use `/alerts disable` to close member access. Existing alerts continue.',
         'On an add command, choose a channel and an optional role to ping. This is separate from the creator role.'
@@ -102,12 +114,17 @@ async function setup(ctx) {
     return logPanel(ctx);
   }
   if (sub === 'disable') {
-    await changeSettings(ctx, { roleId: null }, 'Creator access disabled');
+    await changeSettings(
+      ctx,
+      { roleId: null, editorsPaused: true },
+      'Creator and editor access disabled'
+    );
     return 'Only server managers can make changes. Existing alerts will continue.';
   }
   const role = options.getRole('role', true);
   const youtube = options.getChannel('youtube_channel');
   const updated = {
+    editorsPaused: false,
     roleId: checkCreatorRole(role, guildId),
     channelId: checkChannel(options.getChannel('channel', true), interaction),
     youtubeChannelId: youtube ? checkChannel(youtube, interaction) : null
@@ -116,12 +133,15 @@ async function setup(ctx) {
   return settingsSummary(updated) + '\nGive that role to your creators and have them type `/help`.';
 }
 
-function appearance(options) {
+async function appearance(options) {
   const result = {};
   const reset = options.getString('reset');
   if (reset === 'both' || reset === 'image') result.image = null;
   if (reset === 'both' || reset === 'description') result.description = null;
   const image = options.getString('image');
+  const upload = options.getAttachment('upload');
+  if (image && upload) throw new Error('Choose either an upload or an image link, not both.');
+  if (upload) result.image = await uploadedImage(upload);
   if (image) result.image = customImage(image.trim());
   const text = options.getString('description');
   if (text) result.description = text.trim() || null;
@@ -135,9 +155,7 @@ function accountName(platform, user) {
 
 function listAccounts(platform, users, settings, actor) {
   const { label, color } = platforms[platform];
-  const visible = users.filter(
-    (user) => actor.manager || (user.memberAdded && user.addedBy === actor.id)
-  );
+  const visible = users.filter((user) => canCustomize(user, actor));
   const lines = visible.map((user) => {
     const where = user.channelId || destinationFor(platform, settings);
     const checked = user.lastCheckedAt
@@ -162,12 +180,12 @@ function listAccounts(platform, users, settings, actor) {
   return { embeds: [embed] };
 }
 
-async function preview(platform, checker, username, saved) {
+async function preview(platform, { checker, store }, username, saved) {
   const result = await checker.fetchStatus(username);
   const status = platform === 'youtube' ? result.videos.at(-1) : result;
   if (!status) return 'This YouTube channel has no public videos in its feed yet.';
   const watch = { ...saved, username, roleId: null };
-  const alert = buildAlert(platform, watch, status);
+  const alert = buildAlert(platform, watch, status, await store.readImage(watch));
   if (status.isLive === false) {
     alert.embeds[0].setTitle(username + ' is offline. Sample alert');
     alert.components = [];
@@ -190,7 +208,7 @@ async function add(ctx, service, username) {
     );
   }
   if (role?.id === guildId) throw new Error('Choose a specific role instead of @everyone.');
-  const fields = appearance(options);
+  const fields = await appearance(options);
   const initial = {};
   if (actor.manager) {
     if (channel) fields.channelId = checkChannel(channel, interaction);
@@ -211,6 +229,7 @@ async function add(ctx, service, username) {
   }
 
   const { created, user, previous } = await store.add(guildId, username, actor, fields, initial);
+  ctx.changedWatch = { platform, user };
   await audit(ctx, created ? 'Watch added' : 'Watch updated', {
     platform,
     before: previous,
@@ -239,7 +258,7 @@ async function add(ctx, service, username) {
     );
   if (user.game) embed.addFields({ name: 'Game', value: user.game, inline: true });
   const note = platform === 'youtube' ? 'Only new uploads will be posted. ' : '';
-  embed.setDescription(note + 'Use `/' + platform + ' check` for a private preview.');
+  embed.setDescription(note + 'Use `/myalerts` for a private sample.');
   return { embeds: [embed] };
 }
 
@@ -247,8 +266,9 @@ async function dispatch(ctx) {
   const { interaction, services, settings, actor } = ctx;
   const { commandName: platform, guildId, options } = interaction;
   const { manager } = actor;
-  const allowed = manager || hasRole(interaction, settings.roleId);
+  const allowed = manager || actor.creator;
   if (platform === 'help') return help(settings, manager, allowed);
+  if (platform === 'myalerts') return myAlerts(ctx);
   const sub = options.getSubcommand();
   ctx.attempt = '/' + platform + ' ' + sub;
   if (platform === 'alerts') {
@@ -258,14 +278,23 @@ async function dispatch(ctx) {
     }
     return setup(ctx);
   }
-  if (!allowed) {
-    if (!['list', 'check'].includes(sub))
-      await audit(ctx, 'Blocked: creator role required', { denied: true, target: ctx.attempt });
-    return settingsSummary(settings) + '\nUse `/help` for instructions.';
-  }
-
   const service = services[platform];
   const { store, checker } = service;
+  // An assignment grants access only to this watch, never to the platform's add/remove commands.
+  const assignedOnly =
+    !allowed &&
+    actor.editorsEnabled &&
+    ['customize', 'list', 'check'].includes(sub) &&
+    (await store.list(guildId)).some((user) => canCustomize(user, actor));
+  if (!allowed && !assignedOnly) {
+    if (!['list', 'check'].includes(sub))
+      await audit(ctx, 'Blocked: creator role required', { denied: true, target: ctx.attempt });
+    return (
+      settingsSummary(settings) +
+      '\nUse `/myalerts` for assigned accounts or `/help` for instructions.'
+    );
+  }
+
   if (sub === 'list') return listAccounts(platform, await store.list(guildId), settings, actor);
   if (platform === 'twitch' && !checker.configured && ['add', 'check'].includes(sub)) {
     return 'Twitch needs TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET in Railway. Ask a server manager.';
@@ -275,18 +304,27 @@ async function dispatch(ctx) {
     platform === 'youtube' ? await resolveChannel(input) : store.normalizeUsername(input);
   ctx.attempt += ' ' + username;
   if (sub === 'add') return add(ctx, service, username);
-  if (sub === 'check') {
+  if (sub === 'check' || sub === 'customize') {
     const user = await store.get(guildId, username);
-    const own = manager || (user?.memberAdded && user.addedBy === actor.id);
-    return preview(platform, checker, username, own ? user : null);
+    const editable = canCustomize(user, actor);
+    if (assignedOnly && !editable)
+      throw new AccessDenied(
+        'This account is not assigned to you. Use /myalerts to see your accounts.'
+      );
+    if (sub === 'check') return preview(platform, service, username, editable ? user : null);
+    if (!editable)
+      throw new AccessDenied(
+        'Only the member who added this account, an assigned editor or a manager can customize it. Ask a manager to assign you in /alerts manage.'
+      );
   }
   if (sub === 'remove') {
     const removed = await editWatch(ctx, platform, username, null);
     return 'Stopped watching ' + accountName(platform, removed) + '.';
   }
   let changes;
-  if (sub === 'customize') changes = appearance(options);
-  else if (platform === 'tiktok' && sub === 'game')
+  if (sub === 'customize') {
+    changes = await appearance(options);
+  } else if (platform === 'tiktok' && sub === 'game')
     changes = { game: options.getString('game', true).trim() };
   else if (platform === 'tiktok' && sub === 'cleargame') changes = { game: null };
   else return 'Unknown command. Use `/help` for available commands.';
@@ -295,18 +333,17 @@ async function dispatch(ctx) {
   return (
     'Updated ' +
     accountName(platform, updated) +
-    '. Use `/' +
-    platform +
-    ' check` for a private preview.'
+    '. Use `/myalerts` for a private sample. Changes apply to future alerts.'
   );
 }
 
 export async function handleInteraction({ interaction, services, settings }) {
   const slash = interaction.isChatInputCommand();
   if (slash) {
-    if (!['help', 'alerts', ...Object.keys(services)].includes(interaction.commandName)) return;
+    if (!['help', 'alerts', 'myalerts', ...Object.keys(services)].includes(interaction.commandName))
+      return;
   } else if (
-    !interaction.customId?.startsWith('am:') ||
+    !/^(am|ma):/.test(interaction.customId) ||
     !(
       interaction.isMessageComponent() ||
       (interaction.isModalSubmit() && interaction.isFromMessage())
@@ -326,8 +363,8 @@ export async function handleInteraction({ interaction, services, settings }) {
     interaction.memberPermissions?.has(Permissions.Administrator)
   );
   const actor = { id: interaction.user.id, manager };
-  const [, owner, action] = interaction.customId?.split(':') ?? [];
-  const blocked = !slash && (!manager || owner !== actor.id);
+  const [menu, owner, action] = interaction.customId?.split(':') ?? [];
+  const blocked = !slash && ((menu === 'am' && !manager) || owner !== actor.id);
   if (slash || blocked) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   else if (action !== 'edit') await interaction.deferUpdate();
   const ctx = {
@@ -338,6 +375,8 @@ export async function handleInteraction({ interaction, services, settings }) {
     settings: await settings.get(interaction.guildId),
     attempt: 'Management menu'
   };
+  actor.creator = hasRole(interaction, ctx.settings.roleId);
+  actor.editorsEnabled = !ctx.settings.editorsPaused;
   if (blocked) {
     await audit(ctx, 'Blocked: unauthorized menu access', { denied: true, target: ctx.attempt });
     return interaction.editReply({
@@ -347,7 +386,11 @@ export async function handleInteraction({ interaction, services, settings }) {
   }
   let result;
   try {
-    result = slash ? await dispatch(ctx) : await manage(ctx);
+    result = slash
+      ? await dispatch(ctx)
+      : menu === 'ma'
+        ? await memberMenu(ctx)
+        : await manage(ctx);
   } catch (error) {
     if (error instanceof AccessDenied)
       await audit(ctx, 'Blocked: access denied', { denied: true, target: ctx.attempt });
@@ -356,11 +399,21 @@ export async function handleInteraction({ interaction, services, settings }) {
   if (!result) return; // A modal was opened instead.
   const response = typeof result === 'string' ? { content: result } : result;
   if (
-    manager &&
     slash &&
-    (interaction.commandName === 'help' || interaction.options.getSubcommand() === 'list')
+    (interaction.commandName === 'help' ||
+      (Object.hasOwn(services, interaction.commandName) &&
+        ['list', 'add', 'customize'].includes(interaction.options.getSubcommand())))
   ) {
-    response.components = [managementButtons(ctx)];
+    response.components = [manager ? managementButtons(ctx) : myAlertsButton(ctx)];
+  }
+  if (ctx.changedWatch?.user.image?.startsWith('upload:')) {
+    const { user, platform } = ctx.changedWatch;
+    const where = user.channelId || destinationFor(platform, ctx.settings);
+    if (!canAttach(interaction.guild?.channels?.cache?.get(where))) {
+      response.content =
+        (response.content || '') +
+        '\nImage saved. The posting channel needs Attach Files for the bot, or you can use an HTTPS image link.';
+    }
   }
   if (ctx.auditFailed && manager) {
     response.content =
